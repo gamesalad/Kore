@@ -4,10 +4,9 @@
 #include <kinc/image.h>
 #include <kinc/log.h>
 
-bool use_staging_buffer = false;
-
 bool memory_type_from_properties(uint32_t typeBits, VkFlags requirements_mask, uint32_t *typeIndex);
 void set_image_layout(VkImage image, VkImageAspectFlags aspectMask, VkImageLayout old_image_layout, VkImageLayout new_image_layout);
+void setup_init_cmd();
 
 static void prepare_texture_image(uint8_t *tex_colors, uint32_t tex_width, uint32_t tex_height, struct texture_object *tex_obj, VkImageTiling tiling,
                                   VkImageUsageFlags usage, VkFlags required_props, VkDeviceSize *deviceSize, VkFormat tex_format) {
@@ -165,6 +164,180 @@ static void destroy_texture_image(struct texture_object *tex_obj) {
 	vkFreeMemory(vk_ctx.device, tex_obj->mem, NULL);
 }
 
+static uint32_t vk_format_texel_size(VkFormat format) {
+	switch (format) {
+	case VK_FORMAT_R32G32B32A32_SFLOAT:
+		return 16;
+	case VK_FORMAT_R16G16B16A16_SFLOAT:
+		return 8;
+	case VK_FORMAT_R32_SFLOAT:
+		return 4;
+	case VK_FORMAT_R16_SFLOAT:
+		return 2;
+	case VK_FORMAT_R8_UNORM:
+		return 1;
+	default:
+		return 4;
+	}
+}
+
+// The kinc_image -> texel conversion prepare_texture_image does, into a
+// tightly packed buffer: BGRA formats are swizzled from the image's RGBA,
+// every other format is copied as is.
+static void pack_texels(uint8_t *dst, const uint8_t *src, uint32_t width, uint32_t height, VkFormat format) {
+	if (format == VK_FORMAT_B8G8R8A8_UNORM) {
+		for (uint32_t i = 0; i < width * height; ++i) {
+			dst[i * 4 + 0] = src[i * 4 + 2];
+			dst[i * 4 + 1] = src[i * 4 + 1];
+			dst[i * 4 + 2] = src[i * 4 + 0];
+			dst[i * 4 + 3] = src[i * 4 + 3];
+		}
+	}
+	else {
+		memcpy(dst, src, (size_t)width * height * vk_format_texel_size(format));
+	}
+}
+
+static void texture_copy_barrier(VkImage image, VkImageLayout old_layout, VkImageLayout new_layout, VkAccessFlags src_access, VkAccessFlags dst_access,
+                                 VkPipelineStageFlags src_stage, VkPipelineStageFlags dst_stage) {
+	setup_init_cmd();
+	VkImageMemoryBarrier barrier = {0};
+	barrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+	barrier.srcAccessMask = src_access;
+	barrier.dstAccessMask = dst_access;
+	barrier.oldLayout = old_layout;
+	barrier.newLayout = new_layout;
+	barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+	barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+	barrier.image = image;
+	barrier.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+	barrier.subresourceRange.baseMipLevel = 0;
+	barrier.subresourceRange.levelCount = 1;
+	barrier.subresourceRange.baseArrayLayer = 0;
+	barrier.subresourceRange.layerCount = 1;
+	vkCmdPipelineBarrier(vk_ctx.setup_cmd, src_stage, dst_stage, 0, 0, NULL, 0, NULL, 1, &barrier);
+}
+
+// A sampled image in VK_IMAGE_TILING_OPTIMAL, device-local memory, layout
+// UNDEFINED until upload_optimal fills it. Optimal tiling is the GPU's own
+// (swizzled / compressed) layout: sampling a linear image misses the texture
+// cache on every row change, worst on tiled mobile GPUs and under
+// minification.
+static void create_optimal_image(uint32_t width, uint32_t height, VkFormat format, struct texture_object *tex_obj, VkDeviceSize *deviceSize) {
+	tex_obj->tex_width = width;
+	tex_obj->tex_height = height;
+
+	VkImageCreateInfo info = {0};
+	info.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+	info.imageType = VK_IMAGE_TYPE_2D;
+	info.format = format;
+	info.extent.width = width;
+	info.extent.height = height;
+	info.extent.depth = 1;
+	info.mipLevels = 1;
+	info.arrayLayers = 1;
+	info.samples = VK_SAMPLE_COUNT_1_BIT;
+	info.tiling = VK_IMAGE_TILING_OPTIMAL;
+	info.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+	info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+	info.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+	VkResult err = vkCreateImage(vk_ctx.device, &info, NULL, &tex_obj->image);
+	assert(!err);
+
+	VkMemoryRequirements reqs;
+	vkGetImageMemoryRequirements(vk_ctx.device, tex_obj->image, &reqs);
+	VkMemoryAllocateInfo alloc = {0};
+	alloc.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+	alloc.allocationSize = reqs.size;
+	*deviceSize = reqs.size;
+	bool pass = memory_type_from_properties(reqs.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &alloc.memoryTypeIndex);
+	assert(pass);
+	err = vkAllocateMemory(vk_ctx.device, &alloc, NULL, &tex_obj->mem);
+	assert(!err);
+	err = vkBindImageMemory(vk_ctx.device, tex_obj->image, tex_obj->mem, 0);
+	assert(!err);
+
+	// The layout descriptors are written with (write_tex_descs), like every
+	// other texture; upload_optimal ends in it.
+	tex_obj->imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+}
+
+// Copies width x height tightly packed texels into an optimal image through
+// a host-visible staging buffer, then leaves the image in GENERAL, visible to
+// shader reads. convert: texels are a kinc_image's (pack_texels); otherwise
+// they are already in the image's byte order (lock / unlock). Waits for the
+// queue like every other texture upload here (flush_init_cmd).
+static void upload_optimal(VkImage image, VkImageLayout old_layout, const uint8_t *texels, uint32_t width, uint32_t height, VkFormat format, bool convert) {
+	VkDeviceSize size = (VkDeviceSize)width * height * vk_format_texel_size(format);
+
+	VkBufferCreateInfo buf_info = {0};
+	buf_info.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+	buf_info.size = size;
+	buf_info.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+	buf_info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+	VkBuffer buffer;
+	VkResult err = vkCreateBuffer(vk_ctx.device, &buf_info, NULL, &buffer);
+	assert(!err);
+
+	VkMemoryRequirements reqs;
+	vkGetBufferMemoryRequirements(vk_ctx.device, buffer, &reqs);
+	VkMemoryAllocateInfo alloc = {0};
+	alloc.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+	alloc.allocationSize = reqs.size;
+	bool pass = memory_type_from_properties(reqs.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+	                                        &alloc.memoryTypeIndex);
+	assert(pass);
+	VkDeviceMemory memory;
+	err = vkAllocateMemory(vk_ctx.device, &alloc, NULL, &memory);
+	assert(!err);
+	err = vkBindBufferMemory(vk_ctx.device, buffer, memory, 0);
+	assert(!err);
+
+	uint8_t *data;
+	err = vkMapMemory(vk_ctx.device, memory, 0, size, 0, (void **)&data);
+	assert(!err);
+	if (texels != NULL) {
+		if (convert) {
+			pack_texels(data, texels, width, height, format);
+		}
+		else {
+			memcpy(data, texels, (size_t)size);
+		}
+	}
+	else {
+		memset(data, 0, (size_t)size);
+	}
+	vkUnmapMemory(vk_ctx.device, memory);
+
+	// Earlier draws that sampled the image finish before the copy overwrites it.
+	texture_copy_barrier(image, old_layout, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, VK_ACCESS_TRANSFER_WRITE_BIT,
+	                     old_layout == VK_IMAGE_LAYOUT_UNDEFINED ? VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT
+	                                                              : (VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT),
+	                     VK_PIPELINE_STAGE_TRANSFER_BIT);
+
+	VkBufferImageCopy region = {0};
+	region.bufferOffset = 0;
+	region.bufferRowLength = 0;
+	region.bufferImageHeight = 0;
+	region.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+	region.imageSubresource.mipLevel = 0;
+	region.imageSubresource.baseArrayLayer = 0;
+	region.imageSubresource.layerCount = 1;
+	region.imageExtent.width = width;
+	region.imageExtent.height = height;
+	region.imageExtent.depth = 1;
+	vkCmdCopyBufferToImage(vk_ctx.setup_cmd, buffer, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+
+	// The copy's writes become visible to the shaders that sample the image.
+	texture_copy_barrier(image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
+	                     VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+
+	flush_init_cmd();
+
+	vkDestroyBuffer(vk_ctx.device, buffer, NULL);
+	vkFreeMemory(vk_ctx.device, memory, NULL);
+}
+
 static VkFormat convert_image_format(kinc_image_format_t format) {
 	switch (format) {
 	case KINC_IMAGE_FORMAT_RGBA128:
@@ -211,6 +384,12 @@ static int format_byte_size(kinc_image_format_t format) {
 }
 
 static void update_stride(kinc_g5_texture_t *texture) {
+	if (texture->impl.optimal) {
+		// vkGetImageSubresourceLayout is only defined for linear images; lock
+		// hands out a tightly packed buffer.
+		texture->impl.stride = (int)(texture->impl.texture.tex_width * vk_format_texel_size(texture->impl.format));
+		return;
+	}
 	VkImageSubresource subres = {0};
 	subres.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
 	subres.mipLevel = 0;
@@ -232,53 +411,36 @@ void kinc_g5_texture_init_from_image(kinc_g5_texture_t *texture, kinc_image_t *i
 
 	vkGetPhysicalDeviceFormatProperties(vk_ctx.gpu, tex_format, &props);
 
-	if ((props.linearTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT) && !use_staging_buffer) {
-		// Device can texture using linear textures
+	texture->impl.format = tex_format;
+	texture->impl.conversionBuffer = NULL;
+
+	// Optimal tiling whenever the format supports it. Linear tiling (the
+	// former default whenever the device could sample it) is sampled with
+	// no swizzle, so on tiled mobile GPUs every row change misses the
+	// texture cache. -DKINC_VULKAN_LINEAR_TEXTURES restores the linear
+	// path, for A/B measurement.
+	bool optimal = (props.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT) != 0;
+#ifdef KINC_VULKAN_LINEAR_TEXTURES
+	if (props.linearTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT) {
+		optimal = false;
+	}
+#endif
+	texture->impl.optimal = optimal;
+
+	if (optimal) {
+		create_optimal_image((uint32_t)image->width, (uint32_t)image->height, tex_format, &texture->impl.texture, &texture->impl.deviceSize);
+		upload_optimal(texture->impl.texture.image, VK_IMAGE_LAYOUT_UNDEFINED, (const uint8_t *)image->data, (uint32_t)image->width,
+		               (uint32_t)image->height, tex_format, true);
+	}
+	else if (props.linearTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT) {
 		prepare_texture_image((uint8_t *)image->data, (uint32_t)image->width, (uint32_t)image->height, &texture->impl.texture, VK_IMAGE_TILING_LINEAR,
 		                      VK_IMAGE_USAGE_SAMPLED_BIT /*| VK_IMAGE_USAGE_STORAGE_BIT*/, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, &texture->impl.deviceSize,
 		                      tex_format);
 
 		flush_init_cmd();
 	}
-	else if (props.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT) {
-		// Must use staging buffer to copy linear texture to optimized
-		struct texture_object staging_texture;
-
-		memset(&staging_texture, 0, sizeof(staging_texture));
-		prepare_texture_image((uint8_t *)image->data, (uint32_t)image->width, (uint32_t)image->height, &staging_texture, VK_IMAGE_TILING_LINEAR,
-		                      VK_IMAGE_USAGE_TRANSFER_SRC_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, &texture->impl.deviceSize, tex_format);
-		prepare_texture_image((uint8_t *)image->data, (uint32_t)image->width, (uint32_t)image->height, &texture->impl.texture, VK_IMAGE_TILING_OPTIMAL,
-		                      (VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT /*| VK_IMAGE_USAGE_STORAGE_BIT*/),
-		                      VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &texture->impl.deviceSize, tex_format);
-		set_image_layout(staging_texture.image, VK_IMAGE_ASPECT_COLOR_BIT, staging_texture.imageLayout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
-		set_image_layout(texture->impl.texture.image, VK_IMAGE_ASPECT_COLOR_BIT, texture->impl.texture.imageLayout, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
-
-		VkImageCopy copy_region = {0};
-		copy_region.srcSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-		copy_region.srcSubresource.mipLevel = 0;
-		copy_region.srcSubresource.baseArrayLayer = 0;
-		copy_region.srcSubresource.layerCount = 1;
-		copy_region.srcOffset.x = copy_region.srcOffset.y = copy_region.srcOffset.z = 0;
-		copy_region.dstSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-		copy_region.dstSubresource.mipLevel = 0;
-		copy_region.dstSubresource.baseArrayLayer = 0;
-		copy_region.dstSubresource.layerCount = 1;
-		copy_region.dstOffset.x = copy_region.dstOffset.y = copy_region.dstOffset.z = 0;
-		copy_region.extent.width = (uint32_t)staging_texture.tex_width;
-		copy_region.extent.height = (uint32_t)staging_texture.tex_height;
-		copy_region.extent.depth = 1;
-
-		vkCmdCopyImage(vk_ctx.setup_cmd, staging_texture.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, texture->impl.texture.image,
-		               VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy_region);
-
-		set_image_layout(texture->impl.texture.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, texture->impl.texture.imageLayout);
-
-		flush_init_cmd();
-
-		destroy_texture_image(&staging_texture);
-	}
 	else {
-		assert(!"No support for B8G8R8A8_UNORM as texture image format");
+		assert(!"The texture format can't be sampled");
 	}
 
 	update_stride(texture);
@@ -314,6 +476,9 @@ void kinc_g5_texture_init(kinc_g5_texture_t *texture, int width, int height, kin
 	VkResult err;
 
 	vkGetPhysicalDeviceFormatProperties(vk_ctx.gpu, tex_format, &props);
+	texture->impl.format = tex_format;
+	texture->impl.conversionBuffer = NULL;
+	texture->impl.optimal = false;
 
 	// Device can texture using linear textures
 	prepare_texture_image(NULL, (uint32_t)width, (uint32_t)height, &texture->impl.texture, VK_IMAGE_TILING_LINEAR,
@@ -357,6 +522,9 @@ void kinc_g5_texture_init_non_sampled_access(kinc_g5_texture_t *texture, int wid
 	VkResult err;
 
 	vkGetPhysicalDeviceFormatProperties(vk_ctx.gpu, tex_format, &props);
+	texture->impl.format = tex_format;
+	texture->impl.conversionBuffer = NULL;
+	texture->impl.optimal = false;
 
 	// Device can texture using linear textures
 	prepare_texture_image(NULL, (uint32_t)width, (uint32_t)height, &texture->impl.texture, VK_IMAGE_TILING_OPTIMAL,
@@ -390,6 +558,8 @@ void kinc_g5_texture_init_non_sampled_access(kinc_g5_texture_t *texture, int wid
 }
 
 void kinc_g5_texture_destroy(kinc_g5_texture_t *texture) {
+	free(texture->impl.conversionBuffer);
+	texture->impl.conversionBuffer = NULL;
 	vkDestroyImageView(vk_ctx.device, texture->impl.texture.view, NULL);
 	destroy_texture_image(&texture->impl.texture);
 }
@@ -401,6 +571,16 @@ int kinc_g5_texture_stride(kinc_g5_texture_t *texture) {
 }
 
 uint8_t *kinc_g5_texture_lock(kinc_g5_texture_t *texture) {
+	if (texture->impl.optimal) {
+		// Device-local memory can't be mapped: a zeroed CPU buffer the caller
+		// fills whole (Kha's Image.lock contract; HTML5 hands out new bytes
+		// too), uploaded in unlock.
+		if (texture->impl.conversionBuffer == NULL) {
+			texture->impl.conversionBuffer = (uint8_t *)calloc((size_t)texture->impl.stride * texture->impl.texture.tex_height, 1);
+		}
+		return texture->impl.conversionBuffer;
+	}
+
 	void *data;
 
 	VkResult err = vkMapMemory(vk_ctx.device, texture->impl.texture.mem, 0, texture->impl.deviceSize, 0, &data);
@@ -410,6 +590,15 @@ uint8_t *kinc_g5_texture_lock(kinc_g5_texture_t *texture) {
 }
 
 void kinc_g5_texture_unlock(kinc_g5_texture_t *texture) {
+	if (texture->impl.optimal) {
+		if (texture->impl.conversionBuffer != NULL) {
+			upload_optimal(texture->impl.texture.image, texture->impl.texture.imageLayout, texture->impl.conversionBuffer,
+			               (uint32_t)texture->impl.texture.tex_width, (uint32_t)texture->impl.texture.tex_height, texture->impl.format, false);
+			free(texture->impl.conversionBuffer);
+			texture->impl.conversionBuffer = NULL;
+		}
+		return;
+	}
 	vkUnmapMemory(vk_ctx.device, texture->impl.texture.mem);
 }
 
