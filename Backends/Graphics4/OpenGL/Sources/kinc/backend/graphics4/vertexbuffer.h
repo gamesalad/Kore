@@ -19,6 +19,9 @@ typedef struct {
 	kinc_g4_vertex_structure_t structure;
 	// #endif
 	int instanceDataStepRate;
+	unsigned glUsage;
+	// Bytes uploaded since the GL storage was last (re)allocated; see upload() in vertexbuffer.c.h.
+	int writeHead;
 #ifndef NDEBUG
 	bool initialized;
 #endif

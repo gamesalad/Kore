@@ -7,13 +7,73 @@
 
 #include <assert.h>
 #include <stdlib.h>
+#include <string.h>
 
 extern kinc_g4_index_buffer_t *Kinc_Internal_CurrentIndexBuffer;
 static kinc_g4_vertex_buffer_t *currentVertexBuffer = NULL;
 
 #if defined(KINC_OPENGL_ES) && defined(KINC_ANDROID) && KINC_ANDROID_API >= 18
 void *glesVertexAttribDivisor;
+
+// Streaming uploads for dynamic buffers on GLES 3. glBufferSubData into a buffer
+// that a queued draw still reads makes tiled GPUs (Mali, PowerVR) stall or copy
+// the whole buffer ("resource ghosting"), once per upload. Callers that write a
+// dynamic buffer front to back (Kha's g2 painters) instead get each range
+// mapped UNSYNCHRONIZED: it lies past everything uploaded since the storage was
+// last allocated, so no queued draw can be reading it. A write that goes back
+// (start < writeHead) orphans the storage first and re-sends the CPU copy, which
+// keeps every earlier range valid for callers that redraw them.
+#define KINC_GL_STREAM_UPLOAD
+extern int gles_version;
+static void *(*glesMapBufferRange)(GLenum target, GLintptr offset, GLsizeiptr length, GLbitfield access) = NULL;
+static GLboolean (*glesUnmapBuffer)(GLenum target) = NULL;
+static int streamUploadState = 0; // 0 = not checked, 1 = available, -1 = unavailable
+
+static bool streamUploadAvailable(void) {
+	if (streamUploadState == 0) {
+		streamUploadState = -1;
+		if (gles_version >= 3) {
+			glesMapBufferRange = (void *)eglGetProcAddress("glMapBufferRange");
+			glesUnmapBuffer = (void *)eglGetProcAddress("glUnmapBuffer");
+			if (glesMapBufferRange != NULL && glesUnmapBuffer != NULL) {
+				streamUploadState = 1;
+			}
+		}
+	}
+	return streamUploadState == 1;
+}
 #endif
+
+static void upload(kinc_g4_vertex_buffer_t *buffer, int start, int size) {
+	glBindBuffer(GL_ARRAY_BUFFER, buffer->impl.bufferId);
+	glCheckErrors();
+	uint8_t *u8data = (uint8_t *)buffer->impl.data;
+#ifdef KINC_GL_STREAM_UPLOAD
+	if (size > 0 && buffer->impl.glUsage != GL_STATIC_DRAW && streamUploadAvailable()) {
+		if (start >= buffer->impl.writeHead) {
+			void *dst = glesMapBufferRange(GL_ARRAY_BUFFER, start, size, GL_MAP_WRITE_BIT | GL_MAP_INVALIDATE_RANGE_BIT | GL_MAP_UNSYNCHRONIZED_BIT);
+			glCheckErrors();
+			if (dst != NULL) {
+				memcpy(dst, u8data + start, size);
+				GLboolean intact = glesUnmapBuffer(GL_ARRAY_BUFFER);
+				glCheckErrors();
+				if (intact) {
+					buffer->impl.writeHead = start + size;
+					return;
+				}
+			}
+		}
+		// Going back over ranges queued draws may still read (or the mapping failed):
+		// orphan the storage and send the whole CPU copy into the new one.
+		glBufferData(GL_ARRAY_BUFFER, buffer->impl.myStride * buffer->impl.myCount, u8data, buffer->impl.glUsage);
+		glCheckErrors();
+		buffer->impl.writeHead = start + size;
+		return;
+	}
+#endif
+	glBufferSubData(GL_ARRAY_BUFFER, start, size, u8data + start);
+	glCheckErrors();
+}
 
 void kinc_g4_vertex_buffer_init(kinc_g4_vertex_buffer_t *buffer, int vertexCount, kinc_g4_vertex_structure_t *structure, kinc_g4_usage_t usage,
                                 int instanceDataStepRate) {
@@ -49,6 +109,8 @@ void kinc_g4_vertex_buffer_init(kinc_g4_vertex_buffer_t *buffer, int vertexCount
 	glCheckErrors();
 	glBufferData(GL_ARRAY_BUFFER, buffer->impl.myStride * buffer->impl.myCount, NULL, gl_usage);
 	glCheckErrors();
+	buffer->impl.glUsage = gl_usage;
+	buffer->impl.writeHead = 0;
 	buffer->impl.data = (float *)malloc(vertexCount * buffer->impl.myStride);
 }
 
@@ -74,22 +136,14 @@ float *kinc_g4_vertex_buffer_lock(kinc_g4_vertex_buffer_t *buffer, int start, in
 }
 
 void kinc_g4_vertex_buffer_unlock_all(kinc_g4_vertex_buffer_t *buffer) {
-	glBindBuffer(GL_ARRAY_BUFFER, buffer->impl.bufferId);
-	glCheckErrors();
-	uint8_t *u8data = (uint8_t *)buffer->impl.data;
-	glBufferSubData(GL_ARRAY_BUFFER, buffer->impl.sectionStart, buffer->impl.sectionSize, u8data + buffer->impl.sectionStart);
-	glCheckErrors();
+	upload(buffer, buffer->impl.sectionStart, buffer->impl.sectionSize);
 #ifndef NDEBUG
 	buffer->impl.initialized = true;
 #endif
 }
 
 void kinc_g4_vertex_buffer_unlock(kinc_g4_vertex_buffer_t *buffer, int count) {
-	glBindBuffer(GL_ARRAY_BUFFER, buffer->impl.bufferId);
-	glCheckErrors();
-	uint8_t *u8data = (uint8_t *)buffer->impl.data;
-	glBufferSubData(GL_ARRAY_BUFFER, buffer->impl.sectionStart, count * buffer->impl.myStride, u8data + buffer->impl.sectionStart);
-	glCheckErrors();
+	upload(buffer, buffer->impl.sectionStart, count * buffer->impl.myStride);
 #ifndef NDEBUG
 	buffer->impl.initialized = true;
 #endif
