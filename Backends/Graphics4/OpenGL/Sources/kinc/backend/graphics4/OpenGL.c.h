@@ -659,7 +659,19 @@ void kinc_egl_init_window(int window) {
 }
 
 void kinc_egl_destroy_window(int window) {
-	eglMakeCurrent(egl_display, kinc_egl_windows[window].surface, kinc_egl_windows[window].surface, egl_context);
+	// Unbind the surface before destroying it. eglDestroySurface on the
+	// CURRENT surface only marks it; the real release then happens at the
+	// next eglMakeCurrent - on Android that is APP_CMD_INIT_WINDOW, after
+	// the Java side has already torn down the old window. Android 12+ frees
+	// the surface's BLASTBufferQueue there, on this thread (not attached to
+	// the JVM), and its transaction-hang callback dereferences a null
+	// JNIEnv: SIGSEGV in kinc_egl_init_window after a lock/unlock. Releasing
+	// it here, while the window is still alive, is the documented order.
+	// The context is only unbound, not destroyed: every GL object survives
+	// and kinc_egl_init_window binds it again. (EGL_NO_CONTEXT rather than
+	// keeping egl_context bound: a surfaceless current context needs
+	// EGL_KHR_surfaceless_context, which not every GLES driver has.)
+	eglMakeCurrent(egl_display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
 	EGL_CHECK_ERROR()
 	eglDestroySurface(egl_display, kinc_egl_windows[window].surface);
 	EGL_CHECK_ERROR()
