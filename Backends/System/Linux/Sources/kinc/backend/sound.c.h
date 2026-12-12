@@ -17,7 +17,9 @@ snd_pcm_t *playback_handle;
 #define AUDIO_BUFFER_SIZE (4096 * 4)
 short buf[AUDIO_BUFFER_SIZE];
 
-static unsigned int samples_per_second = 44100;
+// Asked for; snd_pcm_hw_params_set_rate_near writes back what the device gives.
+// 48 kHz is the usual native rate (dmix, PipeWire, Steam Deck), so no ALSA-side resample.
+static unsigned int samples_per_second = 48000;
 
 uint32_t kinc_a2_samples_per_second(void) {
 	return samples_per_second;
